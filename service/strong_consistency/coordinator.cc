@@ -535,7 +535,7 @@ const write_batch_config& get_write_batch_config() {
             return v && *v ? std::stoull(v) : def;
         };
         write_batch_config c;
-        c.enabled = env("SCYLLA_SC_BATCH", 0) != 0;
+        c.enabled = env("SCYLLA_SC_BATCH", 1) != 0;
         c.max_in_flight = std::max<uint64_t>(1, env("SCYLLA_SC_BATCH_IN_FLIGHT", c.max_in_flight));
         c.max_writes = std::max<uint64_t>(1, env("SCYLLA_SC_BATCH_MAX_WRITES", c.max_writes));
         c.max_bytes = env("SCYLLA_SC_BATCH_MAX_BYTES", c.max_bytes);
