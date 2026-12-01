@@ -42,6 +42,17 @@ struct write_mutation_v2 final {
     bytes_ostream data;
 };
 
+// PROTOTYPE: several writes to the group's tablet appended as one raft entry. Each element
+// of `writes` is laid out like write_mutation_v2::data; all share `schema_version`.
+struct write_batch_element final {
+    bytes_ostream data;
+};
+
+struct write_batch final {
+    table_schema_version schema_version;
+    std::vector<service::strong_consistency::write_batch_element> writes;
+};
+
 // The variant index is the command's format version. Alternatives are append-only:
 // never reorder, remove or re-encode one in place. A new encoding is a new alternative,
 // written only once a cluster feature says every node can decode it. A new field of an
@@ -52,7 +63,7 @@ struct write_mutation_v2 final {
 // Strongly consistent tables are experimental, and this format change was made a hard
 // cut: mixed-version groups and commitlog entries written before it are unsupported.
 struct raft_command {
-    std::variant<service::strong_consistency::resize_marker, service::strong_consistency::retired_write_mutation, service::strong_consistency::truncate_command, service::strong_consistency::write_mutation_v2> change;
+    std::variant<service::strong_consistency::resize_marker, service::strong_consistency::retired_write_mutation, service::strong_consistency::truncate_command, service::strong_consistency::write_mutation_v2, service::strong_consistency::write_batch> change;
 };
 
 } // namespace strong_consistency

@@ -236,6 +236,16 @@ future<> raft_commitlog_replay_buffer::apply_committed(replica::database& db, db
                 nullptr, "sc_commitlog_replay", db::no_timeout, {});
         auto m = co_await _schemas->decode(group.tablet.table, *write, std::move(permit));
         co_await db.apply_in_memory(m, db.find_column_family(group.tablet.table), db::rp_handle(), db::no_timeout);
+    } else if (auto* batch = std::get_if<sc::write_batch>(&cmd.change)) {
+        if (!_schemas) {
+            _schemas.emplace(db, sys_ks, nullptr);
+        }
+        for (const auto& data : batch->writes) {
+            auto permit = db.get_reader_concurrency_semaphore().make_tracking_only_permit(
+                    nullptr, "sc_commitlog_replay", db::no_timeout, {});
+            auto m = co_await _schemas->decode(group.tablet.table, batch->schema_version, data.data, std::move(permit));
+            co_await db.apply_in_memory(m, db.find_column_family(group.tablet.table), db::rp_handle(), db::no_timeout);
+        }
     } else {
         // The same code the state machine runs. It drops the entries applied above, like
         // the truncate did before the crash, and advances the record the entries after it

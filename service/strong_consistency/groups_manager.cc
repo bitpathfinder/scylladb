@@ -175,6 +175,23 @@ auto raft_server::begin_mutate(abort_source& as) -> begin_mutate_result {
     return timestamp_with_term{new_ts, term};
 }
 
+auto raft_server::try_begin_mutate() -> std::optional<timestamp_with_term> {
+    if (injected_stale_leader()) {
+        return std::nullopt;
+    }
+    const auto leader = _state.server->current_leader();
+    if (!leader || leader != _state.server->id()) {
+        return std::nullopt;
+    }
+    const auto term = _state.server->get_current_term();
+    if (!_state.leader_info || _state.leader_info->term != term) {
+        return std::nullopt;
+    }
+    const auto new_ts = std::max(leader_clock_now(), _state.leader_info->last_timestamp + 1);
+    _state.leader_info->last_timestamp = new_ts;
+    return timestamp_with_term{new_ts, term};
+}
+
 auto raft_server::begin_read(abort_source& as) -> begin_read_result {
     if (const auto stale_leader = injected_stale_leader()) {
         return raft::not_a_leader{*stale_leader};

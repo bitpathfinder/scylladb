@@ -282,6 +282,24 @@ public:
                     _persistence.note_applied(command[i]->idx);
                     continue;
                 }
+                if (const auto* batch = std::get_if<write_batch>(&cmd.change)) {
+                    // PROTOTYPE: the writes of one entry, applied in order like separate entries.
+                    for (const auto& data : batch->writes) {
+                        auto mut = co_await schemas.decode(_tablet.table, batch->schema_version, data.data, permit);
+                        auto& table = _db.find_column_family(_tablet.table);
+                        auto commitlog_pin = _persistence.pin_target_table_for_apply(command[i]->idx);
+                        try {
+                            co_await _db.apply_in_memory(mut, table, std::move(commitlog_pin), db::no_timeout);
+                        } catch (...) {
+                            ++_db.get_stats().total_writes_failed;
+                            throw;
+                        }
+                        ++_db.get_stats().total_writes;
+                    }
+                    _stats->apply_latency.add(lc.stop().latency());
+                    _persistence.note_applied(command[i]->idx);
+                    continue;
+                }
                 const auto& write = std::get<write_mutation_v2>(cmd.change);
                 auto mut = co_await schemas.decode(_tablet.table, write, permit);
                 auto& table = _db.find_column_family(_tablet.table);
@@ -517,8 +535,13 @@ future<schema_store::codec_entry> schema_store::resolve_codec(table_id table, ta
 }
 
 future<mutation> schema_store::decode(table_id table, const write_mutation_v2& w, reader_permit permit) {
-    auto payload = parse_write_payload(w.data);
-    auto [schema, cs] = co_await resolve_codec(table, w.schema_version, payload.ck_fixed_lengths);
+    return decode(table, w.schema_version, w.data, std::move(permit));
+}
+
+future<mutation> schema_store::decode(table_id table, table_schema_version schema_version, const bytes_ostream& data,
+        reader_permit permit) {
+    auto payload = parse_write_payload(data);
+    auto [schema, cs] = co_await resolve_codec(table, schema_version, payload.ck_fixed_lengths);
     co_return co_await sstables::mx::decode_partition(std::move(schema), payload.bases, cs,
             std::move(payload.partition), std::move(permit));
 }

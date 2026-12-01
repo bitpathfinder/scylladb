@@ -54,6 +54,17 @@ struct write_mutation_v2 {
     bytes_ostream data;
 };
 
+// PROTOTYPE: several writes appended as one raft entry by the coordinator's write batcher.
+// Each element of `writes` is laid out like write_mutation_v2::data.
+struct write_batch_element {
+    bytes_ostream data;
+};
+
+struct write_batch {
+    table_schema_version schema_version;
+    std::vector<write_batch_element> writes;
+};
+
 // The phase of a tablet resize a resize_marker entry announces.
 //
 // Terminology, used throughout the strongly consistent resize code. The group being replaced by a
@@ -87,12 +98,13 @@ struct truncate_command {
 struct raft_command {
     // Note: needs to be default-constructible to use with ser::deserialize, which is why the
     // marker, and not the write, comes first.
-    std::variant<resize_marker, retired_write_mutation, truncate_command, write_mutation_v2> change;
+    std::variant<resize_marker, retired_write_mutation, truncate_command, write_mutation_v2, write_batch> change;
 };
 
 // The variant index is the wire format, so the alternatives never move.
 static_assert(std::is_same_v<std::variant_alternative_t<1, decltype(raft_command::change)>, retired_write_mutation>);
 static_assert(std::is_same_v<std::variant_alternative_t<3, decltype(raft_command::change)>, write_mutation_v2>);
+static_assert(std::is_same_v<std::variant_alternative_t<4, decltype(raft_command::change)>, write_batch>);
 
 // Shard-wide cache of the codec_schemas write_mutation_v2 payloads are encoded and
 // decoded with, keyed by the writer's and the reader's schema version. Building one
@@ -188,6 +200,9 @@ public:
     // before its column's drop is skipped. Other data the current schema cannot take
     // throws sstables::mx::column_mismatch_error.
     future<mutation> decode(table_id table, const write_mutation_v2& w, reader_permit permit);
+    // Decodes one element of a write_batch.
+    future<mutation> decode(table_id table, table_schema_version schema_version, const bytes_ostream& data,
+            reader_permit permit);
 };
 
 // Thrown when a command's raft_command::change index is past the alternatives this
