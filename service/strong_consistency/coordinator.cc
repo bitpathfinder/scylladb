@@ -537,7 +537,7 @@ const write_batch_config& get_write_batch_config() {
             return v && *v ? std::stoull(v) : def;
         };
         write_batch_config c;
-        c.enabled = env("SCYLLA_SC_BATCH", 0) != 0;
+        c.enabled = env("SCYLLA_SC_BATCH", 1) != 0;
         const char* mode = std::getenv("SCYLLA_SC_BATCH_MODE");
         c.yield_mode = mode && std::string_view(mode) == "yield";
         c.max_in_flight = std::max<uint64_t>(1, env("SCYLLA_SC_BATCH_IN_FLIGHT", c.max_in_flight));
