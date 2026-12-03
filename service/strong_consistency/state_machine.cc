@@ -130,6 +130,27 @@ public:
                     _persistence.note_applied(command[i]->idx);
                     continue;
                 }
+                if (auto* batch = std::get_if<write_batch>(&cmd.change)) {
+                    // PROTOTYPE: the writes of one entry, applied in order like separate entries.
+                    for (auto& mut : batch->mutations) {
+                        auto schema = co_await schemas.resolve_and_upgrade(mut);
+                        auto commitlog_pin = _persistence.pin_target_table_for_apply(command[i]->idx);
+                        if (utils::get_local_injector().enter("strong_consistency_state_machine_abort_before_apply_in_memory")) {
+                            throw std::runtime_error("strong_consistency_state_machine_abort_before_apply_in_memory");
+                        }
+                        try {
+                            co_await _db.apply_in_memory(mut, std::move(schema), std::move(commitlog_pin), db::no_timeout,
+                                    db::noop_large_data_guardrail::instance());
+                        } catch (...) {
+                            ++_db.get_stats().total_writes_failed;
+                            throw;
+                        }
+                        ++_db.get_stats().total_writes;
+                    }
+                    _stats->apply_latency.add(lc.stop().latency());
+                    _persistence.note_applied(command[i]->idx);
+                    continue;
+                }
                 auto& mut = std::get<write_mutation>(cmd.change).mutation;
                 auto schema = co_await schemas.resolve_and_upgrade(mut);
                 // Taken after the schema resolution, which may yield on the

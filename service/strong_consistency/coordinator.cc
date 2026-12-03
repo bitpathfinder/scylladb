@@ -30,6 +30,8 @@
 #include <fmt/std.h>
 
 #include <algorithm>
+#include <limits>
+#include <seastar/util/later.hh>
 
 namespace service::strong_consistency {
 
@@ -130,6 +132,14 @@ void stats::register_stats() {
 
         sm::make_counter("write_shard_bounces", write_shard_bounces,
             sm::description("number of strong consistency write requests bounced to another shard"), {sg_label})
+            .set_skip_when_empty(),
+
+        sm::make_counter("write_batches", write_batches,
+            sm::description("PROTOTYPE: raft entries of writes while the write batcher is on"), {sg_label})
+            .set_skip_when_empty(),
+
+        sm::make_counter("write_batched_writes", write_batched_writes,
+            sm::description("PROTOTYPE: writes in the raft entries counted by write_batches"), {sg_label})
             .set_skip_when_empty(),
 
         sm::make_summary("read_latency_summary", sm::description("Strong consistency read latency summary"),
@@ -520,6 +530,185 @@ auto coordinator::create_operation_ctx(const schema& schema, const dht::token& t
     });
 }
 
+const write_batch_config& get_write_batch_config() {
+    static const write_batch_config cfg = [] {
+        auto env = [] (const char* name, uint64_t def) -> uint64_t {
+            const char* v = std::getenv(name);
+            return v && *v ? std::stoull(v) : def;
+        };
+        write_batch_config c;
+        c.enabled = env("SCYLLA_SC_BATCH", 0) != 0;
+        const char* mode = std::getenv("SCYLLA_SC_BATCH_MODE");
+        c.yield_mode = mode && std::string_view(mode) == "yield";
+        c.max_in_flight = std::max<uint64_t>(1, env("SCYLLA_SC_BATCH_IN_FLIGHT", c.max_in_flight));
+        c.max_writes = std::max<uint64_t>(1, env("SCYLLA_SC_BATCH_MAX_WRITES", c.max_writes));
+        c.max_bytes = env("SCYLLA_SC_BATCH_MAX_BYTES", c.max_bytes);
+        logger.info("PROTOTYPE write batcher: enabled={} mode={} max_in_flight={} max_writes={} max_bytes={}",
+                c.enabled, c.yield_mode ? "yield" : "group", c.max_in_flight, c.max_writes, c.max_bytes);
+        return c;
+    }();
+    return cfg;
+}
+
+void batch_size_stats::add(size_t n) {
+    ++batches;
+    writes += n;
+    max = std::max<uint64_t>(max, n);
+    size_t b = 0;
+    for (size_t lim = 1; b < buckets.size() - 1 && n > lim; lim *= 2) {
+        ++b;
+    }
+    ++buckets[b];
+    if ((batches & ((uint64_t(1) << 17) - 1)) == 0) {
+        logger.info("PROTOTYPE write batches: {} batches, {} writes, avg {:.2f}, max {}, "
+                "sizes 1:{} 2:{} 3-4:{} 5-8:{} 9-16:{} 17-32:{} 33-64:{} 65+:{}",
+                batches, writes, double(writes) / batches, max, buckets[0], buckets[1], buckets[2],
+                buckets[3], buckets[4], buckets[5], buckets[6], buckets[7]);
+    }
+}
+
+static thread_local batch_size_stats local_batch_sizes;
+
+void write_batcher::kick() noexcept {
+    while (!pending.empty() && pending.front()->cancelled) {
+        pending.pop_front();
+    }
+    // In yield mode the write that scheduled the flush appends the queue; nobody is woken.
+    if (!pending.empty() && !get_write_batch_config().yield_mode && in_flight < get_write_batch_config().max_in_flight) {
+        pending.front()->resolve(batched_write::outcome::flush);
+    }
+}
+
+// A write not yet taken into a batch is cancelled, so its generator is never called.
+static void abort_batched_write(batched_write& w) noexcept {
+    if (!w.taken) {
+        w.cancelled = true;
+    }
+    w.fail(std::make_exception_ptr(raft::request_aborted("strongly consistent write aborted while batched")));
+}
+
+// Waits for w's next outcome. Fails with raft::request_aborted when `as` fires first.
+static future<batched_write::outcome> wait_outcome(batched_write& w, abort_source& as) {
+    if (w.stored) {
+        auto s = std::exchange(w.stored, std::nullopt);
+        if (auto* ex = std::get_if<std::exception_ptr>(&*s)) {
+            return make_exception_future<batched_write::outcome>(std::move(*ex));
+        }
+        return make_ready_future<batched_write::outcome>(std::get<batched_write::outcome>(*s));
+    }
+    auto f = w.done.emplace().get_future();
+    w.abort_sub = as.subscribe([&w] () noexcept { abort_batched_write(w); });
+    if (!w.abort_sub) {
+        abort_batched_write(w);
+    }
+    return f;
+}
+
+// Appends `batch`, whose frozen writes are in `wb`, as one raft entry.
+static void append_batch(raft_server& srv, const lw_shared_ptr<write_batcher>& b, stats& st,
+        std::vector<lw_shared_ptr<batched_write>> batch, write_batch wb) {
+    raft::command raft_cmd;
+    if (batch.size() == 1) {
+        ser::serialize(raft_cmd, raft_command{.change = write_mutation{.mutation = std::move(wb.mutations.front())}});
+    } else {
+        ser::serialize(raft_cmd, raft_command{.change = std::move(wb)});
+    }
+    ++st.write_batches;
+    st.write_batched_writes += batch.size();
+    local_batch_sizes.add(batch.size());
+    ++b->in_flight;
+    // futurize_invoke: a synchronous throw must still resolve the batch's writes.
+    (void)futurize_invoke([&] {
+        return srv.server().add_entry(std::move(raft_cmd), raft::wait_type::committed, nullptr);
+    }).then_wrapped([b, batch = std::move(batch)] (future<> f) mutable noexcept {
+        --b->in_flight;
+        if (!f.failed()) {
+            for (auto& w : batch) {
+                w->resolve(batched_write::outcome::committed);
+            }
+        } else {
+            auto ex = f.get_exception();
+            const bool retry = try_catch<raft::not_a_leader>(ex) || try_catch<raft::dropped_entry>(ex);
+            for (auto& w : batch) {
+                if (retry) {
+                    w->resolve(batched_write::outcome::retry);
+                } else {
+                    w->fail(ex);
+                }
+            }
+        }
+        b->kick();
+    });
+}
+
+// Appends the queued writes of `b` as raft entries while a batch slot is free. Does not
+// suspend: each write's timestamp is taken right before its entry's add_entry(), so the
+// log order matches the timestamp order. See coordinator::mutate().
+static void flush_batches(raft_server& srv, lw_shared_ptr<write_batcher> b, stats& st) {
+    const auto& cfg = get_write_batch_config();
+    const unsigned max_in_flight = cfg.yield_mode ? std::numeric_limits<unsigned>::max() : cfg.max_in_flight;
+    while (b->in_flight < max_in_flight) {
+        while (!b->pending.empty() && b->pending.front()->cancelled) {
+            b->pending.pop_front();
+        }
+        if (b->pending.empty()) {
+            return;
+        }
+        std::vector<lw_shared_ptr<batched_write>> batch;
+        write_batch wb;
+        const auto expected = std::min<size_t>(b->pending.size(), cfg.max_writes);
+        batch.reserve(expected);
+        wb.mutations.reserve(expected);
+        size_t bytes = 0;
+        // A write that would take a non-empty batch over max_bytes. It already has its
+        // timestamp, so it is appended as its own entry right after the batch.
+        lw_shared_ptr<batched_write> overflow;
+        write_batch overflow_wb;
+        while (!b->pending.empty() && batch.size() < cfg.max_writes) {
+            auto w = b->pending.front();
+            if (w->cancelled) {
+                b->pending.pop_front();
+                continue;
+            }
+            auto ts = srv.try_begin_mutate();
+            if (!ts) {
+                // Lost the leadership. Only the first write of a batch can see that: nothing
+                // here suspends. Every queued write goes back to its coordinator's loop.
+                for (auto& q : b->pending) {
+                    q->resolve(batched_write::outcome::retry);
+                }
+                b->pending.clear();
+                return;
+            }
+            b->pending.pop_front();
+            std::optional<frozen_mutation> fm;
+            try {
+                fm.emplace((*w->gen)(ts->timestamp));
+            } catch (...) {
+                w->fail(std::current_exception());
+                continue;
+            }
+            w->taken = true;
+            const auto size = fm->representation().size();
+            if (!batch.empty() && bytes + size > cfg.max_bytes) {
+                overflow = std::move(w);
+                overflow_wb.mutations.push_back(std::move(*fm));
+                break;
+            }
+            bytes += size;
+            wb.mutations.push_back(std::move(*fm));
+            batch.push_back(std::move(w));
+        }
+        if (!batch.empty()) {
+            append_batch(srv, b, st, std::move(batch), std::move(wb));
+        }
+        if (overflow) {
+            // May take in_flight one past max_in_flight; the order matters more.
+            append_batch(srv, b, st, {std::move(overflow)}, std::move(overflow_wb));
+        }
+    }
+}
+
 coordinator::coordinator(groups_manager& groups_manager, replica::database& db, gms::gossiper& gossiper,
         scheduling_group_key stats_key)
     : _groups_manager(groups_manager)
@@ -657,6 +846,19 @@ auto coordinator::mutate(schema_ptr schema,
     op = &get<operation_ctx>(op_result);
     table_stats = op->raft_server.table_stats();
 
+    // PROTOTYPE: this write's entry in the group's write batcher. A write still queued on
+    // exit is cancelled, so the batcher never calls its generator afterwards.
+    lw_shared_ptr<batched_write> bw;
+    auto cancel_queued = defer([&bw] () noexcept {
+        if (bw) {
+            // The subscription is to `aoe`, which dies with this frame; `bw` may not.
+            bw->abort_sub = {};
+            if (!bw->taken) {
+                bw->cancelled = true;
+            }
+        }
+    });
+
     while (true) {
         // `disposition` below is local to one iteration, so the pointer into
         // it must not survive into the next one.
@@ -728,6 +930,71 @@ auto coordinator::mutate(schema_ptr schema,
 
         ts_with_term = &get<raft_server::timestamp_with_term>(disposition);
 
+        // PROTOTYPE: set when an idle group lets this write skip the batcher queue.
+        std::optional<batch_slot> direct_slot;
+        if (get_write_batch_config().enabled && !get_write_batch_config().yield_mode) {
+            if (auto batcher = op->raft_server.batcher();
+                    batcher->pending.empty() && batcher->in_flight < get_write_batch_config().max_in_flight) {
+                direct_slot.emplace(std::move(batcher));
+                ++get_stats().write_batches;
+                ++get_stats().write_batched_writes;
+                local_batch_sizes.add(1);
+            }
+        }
+        if (get_write_batch_config().enabled && !direct_slot) {
+            // PROTOTYPE: queue the write; the batch that carries it takes a new timestamp,
+            // so the one begin_mutate() gave above only confirmed the leadership.
+            if (!bw) {
+                bw = make_lw_shared<batched_write>();
+                bw->gen = &mutation_gen;
+            }
+            bw->taken = false;
+            bw->cancelled = false;
+            bw->stored.reset();
+            auto batcher = op->raft_server.batcher();
+            batcher->pending.push_back(bw);
+            auto outcome = batched_write::outcome::flush;
+            if (get_write_batch_config().yield_mode) {
+                // The first queued write yields once, so other fibers can queue, then
+                // appends the whole queue. Not abortable: the queue must be flushed.
+                if (!batcher->flush_scheduled) {
+                    batcher->flush_scheduled = true;
+                    co_await seastar::yield();
+                    batcher->flush_scheduled = false;
+                    flush_batches(op->raft_server, batcher, get_stats());
+                }
+                auto f = co_await coroutine::as_future(wait_outcome(*bw, aoe.abort_source()));
+                if (f.failed()) {
+                    co_await coroutine::return_exception_ptr(filter_error(f.get_exception()));
+                }
+                outcome = f.get();
+            } else if (batcher->in_flight >= get_write_batch_config().max_in_flight) {
+                auto f = co_await coroutine::as_future(wait_outcome(*bw, aoe.abort_source()));
+                if (f.failed()) {
+                    co_await coroutine::return_exception_ptr(filter_error(f.get_exception()));
+                }
+                outcome = f.get();
+            }
+            while (outcome == batched_write::outcome::flush) {
+                flush_batches(op->raft_server, batcher, get_stats());
+                auto f = co_await coroutine::as_future(wait_outcome(*bw, aoe.abort_source()));
+                if (f.failed()) {
+                    co_await coroutine::return_exception_ptr(filter_error(f.get_exception()));
+                }
+                outcome = f.get();
+            }
+            if (outcome == batched_write::outcome::committed) {
+                tracing::trace(trace_state, "The batched raft entry was committed");
+                co_return mutate_result{
+                    .routing_info = tablet_version_block
+                            ? op->replicas.routing_info(locator::host_id{op->raft_server.server().id().uuid()}, *tablet_version_block)
+                            : std::nullopt,
+                };
+            }
+            ++get_stats().write_retries_dropped_entry;
+            continue;
+        }
+
         // Nothing between begin_mutate() above and add_entry() below may
         // suspend this coroutine, not even a co_await on a ready future
         // (Seastar suspends on those too when the task quota is exhausted).
@@ -757,6 +1024,9 @@ auto coordinator::mutate(schema_ptr schema,
             op->raft_server.server().add_entry(std::move(raft_cmd),
                 raft::wait_type::committed,
                 &aoe.abort_source()));
+        if (direct_slot) {
+            direct_slot->release();
+        }
 
         if (!add_entry_result.failed()) {
             logger.trace("The raft entry for table {}.{} was committed, {}.",

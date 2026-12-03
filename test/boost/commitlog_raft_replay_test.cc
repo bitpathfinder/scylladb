@@ -1656,6 +1656,24 @@ raft::log_entry_ptr make_mutation_entry(const schema_ptr& schema, raft::term_t t
             .term = term, .idx = idx, .data = std::move(cmd)});
 }
 
+// PROTOTYPE: a COMMAND entry carrying a write_batch, as the coordinator's write batcher
+// appends it: one frozen_mutation per write, pk=pks[i] with v=pks[i]+value_base.
+raft::log_entry_ptr make_batch_entry(const schema_ptr& schema, raft::term_t term, raft::index_t idx,
+        std::vector<int32_t> pks, int32_t value_base, api::timestamp_type ts) {
+    service::strong_consistency::write_batch wb;
+    for (auto pk : pks) {
+        mutation m(schema, partition_key::from_single_value(*schema, int32_type->decompose(pk)));
+        const auto ck = clustering_key::make_empty();
+        m.set_clustered_cell(ck, to_bytes("v"), data_value(pk + value_base), ts);
+        m.partition().clustered_row(*schema, ck).apply(row_marker(ts));
+        wb.mutations.push_back(freeze(m));
+    }
+    raft::command cmd;
+    ser::serialize(cmd, service::strong_consistency::raft_command{.change = std::move(wb)});
+    return make_lw_shared<raft::log_entry>(raft::log_entry{
+            .term = term, .idx = idx, .data = std::move(cmd)});
+}
+
 } // anonymous namespace
 
 // Replay persists a floor of commit_idx, so every index at or below it has to have been
@@ -2413,6 +2431,54 @@ SEASTAR_TEST_CASE(test_second_replay_drops_the_copies_the_first_one_superseded) 
         // too. Weak: store_descriptor() returns early at an equal index.
         BOOST_REQUIRE(persisted().truncations == expected_truncations);
         require_committed_rows();
+    }, sc_replay_config());
+}
+
+// PROTOTYPE: replay applies every write of a committed write_batch entry, next to a
+// plain write_mutation entry, and none of the writes of an uncommitted one.
+SEASTAR_TEST_CASE(test_replay_applies_write_batch_entries) {
+    return do_with_cql_env_thread([] (cql_test_env& env) {
+        // Same layout as test_second_replay_drops_the_copies_the_first_one_superseded:
+        // `d` takes the writes, `g` only makes the group id resolve.
+        env.execute_cql("create table ks.d (pk int primary key, v int)").get();
+        env.execute_cql("create table ks.g (pk int primary key)").get();
+        const auto schema = env.local_db().find_schema("ks", "d");
+        const auto gid = make_group_id();
+        set_sc_tablet_metadata(env, env.local_db().find_schema("ks", "g")->id(), gid,
+                locator::tablet_replica_set{
+                        {env.local_db().get_token_metadata().get_my_id(), this_shard_id()}}).get();
+        const auto token_metadata = env.local_db().get_shared_token_metadata().get();
+        const auto& tablets = token_metadata->tablets().get_tablet_map(schema->id());
+        BOOST_REQUIRE(tablets.has_replica(*tablets.tablet_ids().begin(),
+                locator::tablet_replica{.host = token_metadata->get_my_id(), .shard = this_shard_id()}));
+        service::strong_consistency::raft_groups_storage::store_descriptor(
+                env.local_qp(), gid, this_shard_id(), raft::index_t(0), raft::term_t(0),
+                raft::configuration{}, {}).get();
+
+        const auto term = raft::term_t{1};
+        constexpr api::timestamp_type ts = 1000;
+        constexpr int32_t value_base = 100;
+        std::vector<raft::log_entry_ptr> entries{
+            make_batch_entry(schema, term, raft::index_t(1), {1, 2, 3}, value_base, ts),
+            make_mutation_entry(schema, term, raft::index_t(2), 4, 4 + value_base, ts),
+            make_batch_entry(schema, term, raft::index_t(3), {5, 6}, value_base, ts),
+            // Committed only up to 3, so 4 is the uncommitted tail.
+            make_batch_entry(schema, term, raft::index_t(4), {7, 8}, value_base, ts),
+        };
+        db::raft_commitlog_replay_buffer buffer;
+        buffer.add_batch(env.local_db(), env.local_qp(), env.get_system_keyspace().local(),
+                gid, 1, raft::index_t(3), entries).get();
+        buffer.finish_replay(env.local_db(), env.local_qp()).get();
+        const auto data = buffer.take_replayed_group_entries(gid);
+        buffer.stop().get();
+        BOOST_REQUIRE_EQUAL(log_shape(data.entries), sstring("1:4"));
+
+        std::vector<std::vector<bytes_opt>> rows;
+        for (int32_t pk = 1; pk <= 6; ++pk) {
+            rows.push_back({int32_type->decompose(pk), int32_type->decompose(pk + value_base)});
+        }
+        assert_that(env.execute_cql("select pk, v from ks.d").get())
+                .is_rows().with_rows_ignore_order(rows);
     }, sc_replay_config());
 }
 

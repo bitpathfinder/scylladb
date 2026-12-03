@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "service/strong_consistency/write_batcher.hh"
 #include "locator/abstract_replication_strategy.hh"
 #include "locator/tablets.hh"
 #include "locator/tablet_metadata_guard.hh"
@@ -164,6 +165,9 @@ class groups_manager : public peering_sharded_service<groups_manager> {
         // coordinator retries a failed attempt on every replica, and the retry supersedes
         // the calls of the previous attempt that are still running.
         lw_shared_ptr<abort_source> migration_rpc_as;
+
+        // PROTOTYPE: the write batcher of this group, created on first use.
+        lw_shared_ptr<write_batcher> batcher;
     };
 
     netw::messaging_service& _ms;
@@ -394,6 +398,14 @@ public:
         return *_state.server;
     }
 
+    // PROTOTYPE: the group's write batcher.
+    lw_shared_ptr<write_batcher> batcher() {
+        if (!_state.batcher) {
+            _state.batcher = make_lw_shared<write_batcher>();
+        }
+        return _state.batcher;
+    }
+
     // Can be null only after the table is dropped.
     lw_shared_ptr<table_request_stats> table_stats() const {
         return _state.metrics ? _state.metrics->request_stats() : nullptr;
@@ -412,6 +424,9 @@ public:
     };
     using begin_mutate_result = std::variant<timestamp_with_term, raft::not_a_leader, need_wait_for_leader>;
     begin_mutate_result begin_mutate(abort_source&);
+    // PROTOTYPE: begin_mutate() for the write batcher. Returns nullopt instead of a
+    // redirect or a wait, and creates no future.
+    std::optional<timestamp_with_term> try_begin_mutate();
 
     // Possible results:
     //   ok - this node is the leader, proceed with read_barrier() locally

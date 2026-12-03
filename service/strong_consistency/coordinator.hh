@@ -61,6 +61,9 @@ struct stats {
     uint64_t write_retries_dropped_entry = 0;
     uint64_t write_node_bounces = 0;
     uint64_t write_shard_bounces = 0;
+    // PROTOTYPE: raft entries appended by the write batcher, and the writes in them.
+    uint64_t write_batches = 0;
+    uint64_t write_batched_writes = 0;
 
     utils::timed_rate_moving_average_summary_and_histogram linearizable_read;
     utils::timed_rate_moving_average_summary_and_histogram non_linearizable_read;

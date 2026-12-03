@@ -147,6 +147,9 @@ struct test_config {
     bool bypass_cache;
     std::optional<unsigned> initial_tablets;
     unsigned collection = 0;
+    // Non-zero: a write sets only "C0", to a value of this many bytes, like a cql-stress row with
+    // one value column. Zero keeps the five 34 byte cells.
+    unsigned value_size = 0;
     db::consistency_level consistency_level;
     bool shard_aware;
     // Store the table with logstor rather than with sstables. Implies tablets, which is the only
@@ -181,6 +184,7 @@ std::ostream& operator<<(std::ostream& os, const test_config& cfg) {
            << ", query_single_key=" << (cfg.query_single_key ? "yes" : "no")
            << ", counters=" << (cfg.counters ? "yes" : "no")
            << ", collection=" << cfg.collection
+           << ", value_size=" << cfg.value_size
            << ", shard_aware=" << (cfg.shard_aware ? "yes" : "no")
            << ", logstor=" << (cfg.logstor ? "yes" : "no")
            << ", auto_compaction=" << (cfg.auto_compaction ? "yes" : "no")
@@ -192,6 +196,20 @@ std::ostream& operator<<(std::ostream& os, const test_config& cfg) {
 // logstor run writes the row with an INSERT and deletes the whole partition, while an sstable run
 // keeps writing the cells with the UPDATE and the cell delete it has always measured.
 static sstring make_write_query(const test_config& cfg, std::string_view usings = "") {
+    if (cfg.value_size > 0) {
+        // Arbitrary fixed bytes.
+        std::string value = "0x";
+        for (unsigned i = 0; i < cfg.value_size; ++i) {
+            value += fmt::format("{:02x}", (i * 131 + 17) & 0xff);
+        }
+        const auto collection = cfg.collection > 0 ? make_collection_literal(cfg.collection) : sstring();
+        if (cfg.logstor) {
+            return format("INSERT INTO cf (\"KEY\", \"C0\"{}) VALUES (?, {}{}{}) {}",
+                    cfg.collection > 0 ? ", \"CC\"" : "", value, cfg.collection > 0 ? ", " : "", collection, usings);
+        }
+        return format("UPDATE cf {}SET \"C0\" = {}{}{} WHERE \"KEY\" = ?",
+                usings, value, cfg.collection > 0 ? ", \"CC\" = " : "", collection);
+    }
     if (cfg.logstor) {
         std::string collection_column;
         std::string collection_value;
@@ -472,6 +490,9 @@ void write_json_result(std::string result_file, const test_config& cfg, const ag
     if (cfg.collection > 0) {
         params["collection"] = cfg.collection;
     }
+    if (cfg.value_size > 0) {
+        params["value_size"] = cfg.value_size;
+    }
     params["logstor"] = cfg.logstor;
     params["auto_compaction"] = cfg.auto_compaction;
 
@@ -524,6 +545,7 @@ int scylla_simple_query_main(int argc, char** argv) {
         ("operations-per-shard", bpo::value<unsigned>(), "run this many operations per shard (overrides duration)")
         ("counters", "test counters")
         ("collection", bpo::value<unsigned>()->default_value(0), "add map<text,text> collection column with N cells per row (excludes --counters)")
+        ("value-size", bpo::value<unsigned>()->default_value(0), "write one value column of this many bytes instead of five 34 byte ones (excludes --counters)")
         ("tablets", "use tablets")
         ("logstor", "store the table with the logstor storage engine instead of sstables (implies --tablets)")
         ("logstor-disk-size-in-mb", bpo::value<unsigned>()->default_value(1024), "size of the logstor segment pool")
@@ -621,6 +643,10 @@ int scylla_simple_query_main(int argc, char** argv) {
             cfg.counters = app.configuration().contains("counters");
             cfg.flush_memtables = app.configuration().contains("flush");
             cfg.collection = app.configuration()["collection"].as<unsigned>();
+            cfg.value_size = app.configuration()["value-size"].as<unsigned>();
+            if (cfg.counters && cfg.value_size > 0) {
+                throw std::invalid_argument("--value-size and --counters are mutually exclusive");
+            }
             cfg.logstor = app.configuration().contains("logstor");
             if (cfg.counters && cfg.collection > 0) {
                 throw std::invalid_argument("--collection and --counters are mutually exclusive");
