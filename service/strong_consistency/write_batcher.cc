@@ -16,13 +16,12 @@
 
 namespace service::strong_consistency {
 
-void write_batcher::pending_write::resolve(signal received) noexcept {
+void write_batcher::pending_write::resolve(outcome received) noexcept {
     abort_sub = {};
     if (waiter) {
         waiter->set_value(received);
         waiter.reset();
-    } else if (received || !stored) {
-        // A flush request never replaces an outcome that is already stored.
+    } else {
         stored = received;
     }
 }
@@ -36,18 +35,18 @@ void write_batcher::pending_write::fail(std::exception_ptr error) noexcept {
     }
 }
 
-future<write_batcher::signal> write_batcher::pending_write::wait(abort_source& as) {
+future<write_batcher::outcome> write_batcher::pending_write::wait(abort_source& as) {
     if (stored) {
         auto stored_value = std::exchange(stored, std::nullopt);
         if (auto* error = std::get_if<std::exception_ptr>(&*stored_value)) {
-            return make_exception_future<signal>(std::move(*error));
+            return make_exception_future<outcome>(std::move(*error));
         }
-        return make_ready_future<signal>(std::get<signal>(*stored_value));
+        return make_ready_future<outcome>(std::get<outcome>(*stored_value));
     }
     auto signalled = waiter.emplace().get_future();
-    // A write not taken into an entry yet leaves the queue, so it is never appended.
-    // One already taken may still commit; the coordinator reports a timeout either way,
-    // like a write whose own add_entry() is aborted.
+    // The write left the queue by the end of its yield. If it was taken into an entry, the
+    // entry may still commit; the coordinator reports a timeout either way, like a write
+    // whose own add_entry() is aborted.
     auto on_abort = [this] () noexcept {
         unlink();
         fail(std::make_exception_ptr(raft::request_aborted("strongly consistent write aborted while batched")));
@@ -60,7 +59,6 @@ future<write_batcher::signal> write_batcher::pending_write::wait(abort_source& a
 }
 
 future<write_batcher::outcome> write_batcher::write(group& raft_group, mutation_gen& gen, const limits& batch_limits, abort_source& as) {
-    _max_in_flight = batch_limits.max_in_flight;
     auto queued_write = make_lw_shared<pending_write>(gen, as);
     _pending.push_back(*queued_write);
     auto done = defer([&queued_write] () noexcept {
@@ -70,31 +68,23 @@ future<write_batcher::outcome> write_batcher::write(group& raft_group, mutation_
         queued_write->as = nullptr;
         queued_write->abort_sub = {};
     });
-    if (_in_flight < batch_limits.max_in_flight) {
-        // The writes arriving during the yield queue behind this one and share its entry.
-        // Each write at a free slot yields itself, so none waits for a coordinator that
-        // runs in a starved scheduling group.
-        co_await seastar::yield();
-        if (as.abort_requested()) {
-            // Never appended; wait() reports the abort. The writes queued behind it flush
-            // after their own yields, or when an entry commits.
-            queued_write->unlink();
-        } else if (queued_write->is_linked()) {
-            // Not taken into an entry by another coordinator's flush during the yield.
-            flush(raft_group, batch_limits);
-        }
-    }
-    while (true) {
-        auto received = co_await queued_write->wait(as);
-        if (received) {
-            co_return *received;
-        }
+    // The writes arriving during the yield queue behind this one and share its entry.
+    // Each write yields itself, so none waits for a coordinator that runs in a starved
+    // scheduling group, and none waits for a commit to be appended.
+    co_await seastar::yield();
+    if (as.abort_requested()) {
+        // Never appended; wait() reports the abort. The writes queued behind it flush
+        // after their own yields.
+        queued_write->unlink();
+    } else if (queued_write->is_linked()) {
+        // Not taken into an entry by another coordinator's flush during the yield.
         flush(raft_group, batch_limits);
     }
+    co_return co_await queued_write->wait(as);
 }
 
 void write_batcher::flush(group& raft_group, const limits& batch_limits) noexcept {
-    while (_in_flight < batch_limits.max_in_flight && !_pending.empty()) {
+    while (!_pending.empty()) {
         std::vector<lw_shared_ptr<pending_write>> writes;
         write_batch batch;
         // A write that would take a non-empty batch over max_bytes. It has its timestamp
@@ -117,7 +107,7 @@ void write_batcher::flush(group& raft_group, const limits& batch_limits) noexcep
                 }
                 auto queued_write = _pending.front().shared_from_this();
                 if (queued_write->as->abort_requested()) {
-                    // Aborted during its yield, or after kick() dropped its subscription.
+                    // Aborted during its yield, which subscribes to nothing.
                     auto error = std::make_exception_ptr(raft::request_aborted("strongly consistent write aborted while batched"));
                     queued_write->unlink();
                     queued_write->fail(std::move(error));
@@ -144,8 +134,8 @@ void write_batcher::flush(group& raft_group, const limits& batch_limits) noexcep
                 bytes += size;
             }
         } catch (...) {
-            // Out of memory. A commit may not be left to wake the writes still queued,
-            // so they fail with the writes taken so far.
+            // Out of memory. The writes still queued fail with the writes taken so far,
+            // instead of each retrying the flush after its yield.
             auto error = std::current_exception();
             for (auto& queued_write : writes) {
                 queued_write->fail(error);
@@ -196,14 +186,7 @@ void write_batcher::append(group& raft_group, std::vector<lw_shared_ptr<pending_
                 }
             }
         }
-        self->kick();
     });
-}
-
-void write_batcher::kick() noexcept {
-    if (!_pending.empty() && _in_flight < _max_in_flight) {
-        _pending.front().resolve(std::nullopt);
-    }
 }
 
 }

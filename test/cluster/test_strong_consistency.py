@@ -4673,7 +4673,7 @@ async def test_concurrent_writes_are_batched(manager: ScyllaClusterManager):
         insert = cql.prepare(f"INSERT INTO {ks}.test (pk, c) VALUES (?, ?)")
         batches_before, batched_before = await write_batch_counts(manager, servers)
 
-        # All in flight at once, while the leader keeps at most a few entries in flight.
+        # All in flight at once; the writes reaching the leader during one yield share an entry.
         await gather_safely(*(cql.run_async(insert, [pk, pk * 10]) for pk in range(writes)))
 
         batches_after, batched_after = await write_batch_counts(manager, servers)
