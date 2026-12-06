@@ -992,7 +992,7 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "Whether or not to start when commitlog replay could not read a segment in full while this shard hosts strongly consistent raft groups. "
         "The unread bytes may have held raft batches the node already acknowledged, so starting can drop committed entries and diverge the replica from the quorum. "
         "Set it only to recover a node that cannot start because an intact segment is reported damaged.\n")
-    , strongly_consistent_write_batch_max_in_flight(this, "strongly_consistent_write_batch_max_in_flight", liveness::LiveUpdate, value_status::Used, 2,
+    , strongly_consistent_write_batch_max_in_flight(this, "strongly_consistent_write_batch_max_in_flight", liveness::LiveUpdate, value_status::Used, 1,
         "The number of raft entries of strongly consistent writes a raft group leader keeps appended and not yet committed. "
         "A write arriving below that number is appended after one yield, together with the writes that arrived meanwhile. "
         "Writes arriving while that many are in flight wait, and are appended together as one entry once one commits. "

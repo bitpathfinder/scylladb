@@ -71,18 +71,9 @@ future<write_batcher::outcome> write_batcher::write(group& raft_group, mutation_
         queued_write->abort_sub = {};
     });
     if (_in_flight < batch_limits.max_in_flight) {
-        // The writes arriving during the yield queue behind this one and share its entry.
-        // Each write at a free slot yields itself, so none waits for a coordinator that
-        // runs in a starved scheduling group.
-        co_await seastar::yield();
-        if (as.abort_requested()) {
-            // Never appended; wait() reports the abort. The writes queued behind it flush
-            // after their own yields, or when an entry commits.
-            queued_write->unlink();
-        } else if (queued_write->is_linked()) {
-            // Not taken into an entry by another coordinator's flush during the yield.
-            flush(raft_group, batch_limits);
-        }
+        // Group mode (perf experiment): a write at a free slot flushes at once, without a
+        // yield. Writes queue only while max_in_flight entries are uncommitted.
+        flush(raft_group, batch_limits);
     }
     while (true) {
         auto received = co_await queued_write->wait(as);
