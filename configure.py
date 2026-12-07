@@ -905,6 +905,8 @@ arg_parser.add_argument('--i-am-a-masochist', dest='skip_conan', action='store_t
                              'libraries it would provide; fail if any of them is missing')
 arg_parser.add_argument('-h', '--help', action='store_true', help='show this help message and exit')
 args = arg_parser.parse_args()
+# Perf snapshot only: frame pointers in scylla, seastar and abseil, so perf -g can walk stacks on AWS nodes.
+args.user_cflags += ' -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer'
 if args.help:
     arg_parser.print_help()
     arg_parser.exit()
